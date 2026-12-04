@@ -1698,8 +1698,6 @@ def quality_pmid_selection(data: TopicTreeDataset) -> pd.DataFrame:
 
 
 def quality_subset_mask(data: TopicTreeDataset, model: str) -> np.ndarray:
-    if not PROFILE.get("quality_equal_weight_subsets", False):
-        return np.ones(len(data.pmids), dtype=bool)
     return quality_pmid_selection(data)[f"eligible_{model}"].to_numpy(bool)
 
 
