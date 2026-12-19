@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-STAGES = ("description", "reliability", "validation", "formal", "subsets", "forecast", "tables")
+STAGES = ("description", "reliability", "validation", "formal", "subsets", "history", "model", "analysis", "tables")
 
 
 def description(tree: Path, papers: Path, output: Path) -> None:
@@ -119,6 +119,101 @@ def subsets(tree: Path, papers: Path, root: Path) -> None:
     compute_if_weighted_structure_time_trends(out, data)
 
 
+def history(tree: Path, papers: Path, root: Path) -> None:
+    """Rebuild historical S snapshots and cross-source structure identities."""
+    from pmid_hypergraph_pipeline import run_historical_structures
+
+    run_historical_structures(tree, papers, root / "06_structure_identity")
+
+
+def model(tree: Path, papers: Path, root: Path) -> None:
+    """Train the all-year main/holdout P2 and the three historical-width cutoff models."""
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import sys
+
+    import numpy as np
+    import torch
+
+    package = Path(__file__).resolve().parent
+    trainer = package / "p2_model" / "training" / "train_p2.py"
+    target = root / "06_final_figure6" / "model"
+    target.mkdir(parents=True, exist_ok=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    chain_cap = json.loads(
+        (package / "p2_model" / "training" / "chain_cap.json").read_text(encoding="utf-8")
+    )["threshold"]
+    jobs = (
+        ("full", None, "P2_full_all.npz", 258768,
+         "all-year 1881-2027; all clean multi-chain papers; automatic chain cap (current 4)"),
+        ("holdout", None, "P2_full_all_holdout.npz", 256768,
+         "same all-year cap recipe with fixed 2,000-paper holdout excluded"),
+        ("hist", 2010, "P2_cutoff_2010.npz", 82090,
+         "historical-width cutoff; same fixed all-year chain cap"),
+        ("hist", 2015, "P2_cutoff_2015.npz", 121044,
+         "historical-width cutoff; same fixed all-year chain cap"),
+        ("hist", 2020, "P2_cutoff_2020.npz", 172692,
+         "historical-width cutoff; same fixed all-year chain cap"),
+    )
+    for mode, cutoff, name, n_papers, recipe in jobs:
+        cmd = [sys.executable, "-B", str(trainer), "--mode", mode]
+        if cutoff is not None:
+            cmd += ["--cutoff", str(cutoff)]
+        cmd += ["--output", str(target / name), "--device", device, "--loaders", "4"]
+        subprocess.run(cmd, cwd=str(trainer.parent), check=True)
+    manifest = {}
+    for mode, cutoff, name, n_papers, recipe in jobs:
+        with np.load(target / name) as model_file:
+            coef = np.asarray(model_file["coef"])
+            manifest[name[:-4]] = {
+                "cutoff": cutoff,
+                "train_papers": n_papers,
+                "recipe": recipe,
+                "coef_shape": list(coef.shape),
+                "coef_sha256": hashlib.sha256(coef.tobytes()).hexdigest(),
+                "saved_names": [str(value) for value in model_file["names"]],
+                "chain_cap": int(chain_cap),
+            }
+    (target / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    shutil.copy2(package / "p2_model" / "training" / "chain_cap.json",
+                 target / "chain_cap.json")
+    print(f"[model] P2 models written to {target}")
+
+
+def analysis(tree: Path, papers: Path, root: Path) -> None:
+    """Recompute the current P2 holdout/cutoff analysis and export its workbook."""
+    import shutil
+    import subprocess
+    import sys
+
+    package = Path(__file__).resolve().parent
+    fig_dir = root / "06_final_figure6"
+    data_dir = fig_dir / "data"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    # Seed immutable reference data and the current frozen tables, then run
+    # the same holdout/cutoff analysis logic used by the formal project.
+    shutil.copytree(package / "p2_model" / "analysis" / "data", data_dir,
+                    dirs_exist_ok=True)
+    script_dir = package / "p2_model" / "analysis"
+    subprocess.run(
+        [sys.executable, "-B", str(script_dir / "main_holdout_eval.py"),
+         "--data", str(data_dir), "--tree", str(tree)],
+        check=True, cwd=str(package),
+    )
+    subprocess.run(
+        [sys.executable, "-B", str(script_dir / "recompute_cutoff_eval.py"),
+         "--data", str(data_dir)],
+        check=True, cwd=str(package),
+    )
+    from p2_model.analysis.workbook import export
+
+    export(root, data_dir=data_dir)
+
+
 def tables(tree: Path, papers: Path, root: Path) -> None:
     from project_config import TIME
     from publication_tables import supplement_frames, write_book
@@ -145,10 +240,12 @@ def run(stage: str, args: argparse.Namespace) -> None:
         formal(tree, papers, output)
     elif stage == "subsets":
         subsets(tree, papers, output)
-    elif stage == "forecast":
-        from pmid_hypergraph_pipeline import run_temporal_prediction
-
-        run_temporal_prediction(tree, papers, output / "06_predict")
+    elif stage == "history":
+        history(tree, papers, output)
+    elif stage == "model":
+        model(tree, papers, output)
+    elif stage == "analysis":
+        analysis(tree, papers, output)
     elif stage == "tables":
         tables(tree, papers, output)
 

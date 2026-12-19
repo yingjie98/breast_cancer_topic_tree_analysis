@@ -12,13 +12,6 @@ from historical_structure_evolution import (
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
-from prediction_structure_comparison import (
-    Paths,
-    _frozen_summary,
-    _module_simulation_statistics,
-    _unified_identities,
-    forecast_module_time_trajectory,
-)
 from project_config import TIME
 from topic_tree_analysis import parse_year
 
@@ -28,11 +21,6 @@ TREND = {
     "消退": "Decline",
     "爆发": "Burst growth",
     "爆发性消退": "Burst decline",
-    "预测增长": "Projected increase",
-    "预测稳定": "Projected stable",
-    "预测消退": "Projected decline",
-    "预测爆发增长": "Projected burst increase",
-    "预测爆发性消退": "Projected burst decline",
 }
 TRAJECTORY = {
     "持续扩展": "Persistent",
@@ -147,10 +135,10 @@ def make_subset(
 
 
 def make_history(root: Path, compact: pd.DataFrame, full_data) -> pd.DataFrame:
-    blocks = read_csv(root, "06_predict", "09_历史累积S结构块")
+    blocks = read_csv(root, "06_structure_identity", "09_历史累积S结构块")
     members = read_csv(
         root,
-        "06_predict",
+        "06_structure_identity",
         "09_历史累积S结构块节点",
         usecols=[
             "snapshot_end",
@@ -196,69 +184,9 @@ def make_history(root: Path, compact: pd.DataFrame, full_data) -> pd.DataFrame:
     return indexed(counts.reset_index(names="U ID"))
 
 
-def make_forecast(paths: Paths, data) -> tuple[pd.DataFrame, pd.Series]:
-    summary = _frozen_summary(paths)
-    ids = set(summary.future_module_id)
-    nodes, edges, _ = _module_simulation_statistics(
-        pd.read_csv(paths.frozen_node_rows),
-        pd.read_csv(paths.frozen_edge_rows),
-        ids,
-    )
-    sets = {
-        key: set(group.node_id.astype(str))
-        for key, group in nodes.groupby("future_module_id", sort=False)
-    }
-    if set(sets) != ids or any(
-        len(sets[row.future_module_id]) != int(row.all_predicted_node_count)
-        for row in summary.itertuples(index=False)
-    ):
-        raise ValueError("Forecast memberships do not match the selected module inventory.")
-    exposure = pd.read_csv(paths.node_exposure_forecast)
-    annual, trends = forecast_module_time_trajectory(data, edges, sets, exposure)
-    matches = _unified_identities(paths, ids)
-    matches = matches.loc[matches.future_module_id.ne("")]
-    rows = (
-        summary[["future_module_id", "simulation_recurrence_rate"]]
-        .merge(
-            trends,
-            on="future_module_id",
-            validate="one_to_one",
-        )
-        .merge(
-            matches[["future_module_id", "unified_id", "comparison_status"]],
-            on="future_module_id",
-            validate="one_to_one",
-        )
-    )
-    body = pd.DataFrame(
-        {
-            "U ID": rows.unified_id,
-            "Forecast ID": rows.future_module_id,
-            "Correspondence": np.where(
-                rows.comparison_status.eq("prediction-matched"),
-                "Matched to formal S",
-                "Prediction only",
-            ),
-            "Simulation recurrence": rows.simulation_recurrence_rate,
-            f"{TIME.recent_start}–{TIME.observation_end} observed evidence papers": rows[
-                TIME.key("observed_chord_evidence_paper_count_2021_2025")
-            ],
-            f"{TIME.forecast_start}–{TIME.forecast_end} projected paper equivalents": rows[
-                TIME.key("projected_chord_evidence_paper_equivalent_count_2026_2030")
-            ],
-            "Forecast five-year OR": rows.forecast_window_OR_per_5_years,
-            "Trend": rows.forecast_window_time_classification.map(TREND),
-        }
-    )
-    denominators = (
-        annual[["year", "annual_library_paper_exposure"]]
-        .drop_duplicates()
-        .set_index("year", verify_integrity=True)
-    )
-    return indexed(body), denominators.annual_library_paper_exposure
 
 
-def make_corpus(root: Path, forecast: pd.Series) -> pd.DataFrame:
+def make_corpus(root: Path) -> pd.DataFrame:
     annual = read_csv(
         root,
         "03_hypergraph",
@@ -318,24 +246,6 @@ def make_corpus(root: Path, forecast: pd.Series) -> pd.DataFrame:
         rows.append(
             ("Historical structure discovery", TIME.snapshot_labels[end], count, None, count)
         )
-    observed = int(forecast.loc[TIME.recent_start : TIME.observation_end].sum())
-    projected = float(forecast.loc[TIME.forecast_start : TIME.forecast_end].sum())
-    rows += [
-        (
-            "Forecast observed reference",
-            f"{TIME.recent_start}–{TIME.observation_end}",
-            observed,
-            None,
-            observed,
-        ),
-        (
-            "Forecast projection (paper equivalents)",
-            f"{TIME.forecast_start}–{TIME.forecast_end}",
-            None,
-            None,
-            projected,
-        ),
-    ]
     return pd.DataFrame(
         rows,
         columns=[
@@ -350,11 +260,11 @@ def make_corpus(root: Path, forecast: pd.Series) -> pd.DataFrame:
 
 def supplement_frames(root: Path, tree: Path, papers: Path, data) -> dict[str, pd.DataFrame]:
     compact = read_csv(
-        root, "06_predict", "21_所有年度与全量S_JCR_IF_未来结构块统一对齐", dtype=str
+        root, "06_structure_identity", "21_所有年度与全量S_JCR_IF_结构身份统一对齐", dtype=str
     ).fillna("")
     audit = read_csv(
         root,
-        "06_predict",
+        "06_structure_identity",
         "21_统一对齐明细审计",
         usecols=[
             "source_type",
@@ -363,14 +273,12 @@ def supplement_frames(root: Path, tree: Path, papers: Path, data) -> dict[str, p
         ],
     )
     formal, reference_or = make_formal(root, compact)
-    forecast, exposure = make_forecast(Paths(root / "06_predict", tree, papers), data)
     return {
         "S1 Formal S": formal,
         "S2A JCR Q1": make_subset(root, compact, audit, reference_or, "JCR"),
         "S2B IF top 10 percent": make_subset(root, compact, audit, reference_or, "IF"),
         "S3 History": make_history(root, compact, data),
-        "S4 Forecast": forecast,
-        "S5 Corpus": make_corpus(root, exposure),
+        "S5 Corpus": make_corpus(root),
     }
 
 
